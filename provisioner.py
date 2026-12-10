@@ -1,4 +1,4 @@
-import os, shutil, subprocess, sys, signal, time, secrets, hashlib, sqlite3, requests, hmac, base64
+import os, shutil, subprocess, sys, signal, time, secrets, hashlib, sqlite3, requests, hmac, base64, threading
 from pathlib import Path
 from cryptography.fernet import Fernet
 import config, database as db
@@ -119,71 +119,154 @@ def stop_bot(row):
         shutil.rmtree(Path(row["instance_path"]).parents[0],ignore_errors=True)
 
 
+_father_broadcast_lock = threading.Lock()
+
+
 def broadcast_text_all_son_bots(text):
-    """Broadcast to all users across active Son Bots without blocking the Father Bot.
+    """Broadcast once to each unique user in each RUNNING Son Bot database."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    Uses a bounded worker pool, short network timeouts and Telegram flood-wait
-    handling. Database files are opened read-only and are never migrated/rewritten.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-    import time
-
-    message = str(text or '').strip()
+    message = str(text or "").strip()
     if not message:
-        raise ValueError('Broadcast message is empty.')
-    if not message.startswith('🔊 BROADCAST'):
-        message = '🔊 BROADCAST\\n\\n' + message
+        raise ValueError("Broadcast message is empty.")
+    if not message.startswith("🔊 BROADCAST"):
+        message = "🔊 BROADCAST\\n\\n" + message
     if len(message) > 4096:
-        raise ValueError('Broadcast text plus header must be 4096 characters or fewer.')
+        raise ValueError("Broadcast text plus header must be 4096 characters or fewer.")
 
-    jobs = []
-    details = []
-    for row in db.list_bots():
-        if row['status'] != 'RUNNING':
-            continue
-        db_path = Path(row['instance_path']) / 'bot_database.db'
-        if not db_path.exists():
-            details.append(f"@{row['bot_username']}: database missing")
-            continue
-        try:
-            conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
-            try:
-                users = [int(r[0]) for r in conn.execute('SELECT user_id FROM users').fetchall()]
-            finally:
-                conn.close()
-            token = decrypt_token(row['bot_token_enc'])
-            jobs.extend((token, uid) for uid in users)
-            details.append(f"@{row['bot_username']}: queued {len(users)} users")
-        except Exception as exc:
-            details.append(f"@{row['bot_username']}: skipped ({str(exc)[:80]})")
+    # Prevent the web panel and Father Bot command from launching overlapping
+    # copies of the same campaign inside this Father Bot process.
+    if not _father_broadcast_lock.acquire(blocking=False):
+        raise RuntimeError("A Father Bot broadcast is already running.")
 
-    def deliver(job):
-        token, uid = job
-        url = f'https://api.telegram.org/bot{token}/sendMessage'
-        for attempt in range(3):
+    try:
+        jobs = []
+        details = []
+        seen = set()
+
+        for row in db.list_bots():
+            if row["status"] != "RUNNING":
+                continue
+            db_path = Path(row["instance_path"]) / "bot_database.db"
+            if not db_path.exists():
+                details.append(f"@{row['bot_username']}: database missing")
+                continue
             try:
-                response = requests.post(url, data={'chat_id': uid, 'text': message}, timeout=10)
-                payload = response.json()
-                if payload.get('ok'):
-                    return True
-                description = str(payload.get('description', '')).lower()
-                retry_after = (payload.get('parameters') or {}).get('retry_after')
-                if retry_after and attempt < 2:
-                    time.sleep(min(int(retry_after) + 1, 30))
-                    continue
-                if 'too many requests' in description and attempt < 2:
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                return False
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+                try:
+                    # users.user_id is a primary key, DISTINCT is an extra guard
+                    users = [int(r[0]) for r in conn.execute(
+                        "SELECT DISTINCT user_id FROM users"
+                    ).fetchall()]
+                finally:
+                    conn.close()
+
+                token = decrypt_token(row["bot_token_enc"])
+                queued = 0
+                for uid in users:
+                    # A bot/user pair may only enter the queue once.
+                    key = (token, uid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    jobs.append((token, uid, str(db_path)))
+                    queued += 1
+                details.append(f"@{row['bot_username']}: queued {queued} users")
+            except Exception as exc:
+                details.append(f"@{row['bot_username']}: skipped ({str(exc)[:80]})")
+
+        def deliver(job):
+            token, uid, db_path = job
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            try:
+                response = requests.post(
+                    url, data={"chat_id": uid, "text": message}, timeout=(5, 20)
+                )
+                try:
+                    payload = response.json()
+                except Exception:
+                    return "failed", uid, db_path
+
+                if payload.get("ok"):
+                    return "sent", uid, db_path
+
+                description = str(payload.get("description", "")).lower()
+                retry_after = (payload.get("parameters") or {}).get("retry_after")
+                if retry_after:
+                    # Telegram explicitly says this attempt was rejected.
+                    time.sleep(min(float(retry_after) + 0.5, 60))
+                    try:
+                        retry = requests.post(
+                            url, data={"chat_id": uid, "text": message},
+                            timeout=(5, 20)
+                        )
+                        retry_payload = retry.json()
+                        if retry_payload.get("ok"):
+                            return "sent", uid, db_path
+                        retry_desc = str(retry_payload.get("description", "")).lower()
+                        if any(x in retry_desc for x in (
+                            "chat not found", "bot was blocked", "user is deactivated",
+                            "user not found"
+                        )):
+                            return "dead", uid, db_path
+                    except Exception:
+                        pass
+                    return "failed", uid, db_path
+
+                if any(x in description for x in (
+                    "chat not found", "bot was blocked", "user is deactivated",
+                    "user not found"
+                )):
+                    return "dead", uid, db_path
+                return "failed", uid, db_path
+
             except Exception:
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
-        return False
+                # Network timeout/connection loss is ambiguous: Telegram may
+                # already have accepted the message. Do not retry and duplicate.
+                return "failed", uid, db_path
 
-    # Bounded concurrency keeps the parent event loop responsive (callers may
-    # still run this function in a worker thread) and limits API pressure.
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        results = list(pool.map(deliver, jobs))
-    sent = sum(1 for ok in results if ok)
-    total = len(jobs)
-    return {'total': total, 'sent': sent, 'failed': total - sent, 'details': details}
+        sent = failed = dead = 0
+        dead_by_db = {}
+        # The pool overlaps network waits while Telegram's per-bot flood
+        # control is respected through explicit 429 handling.
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            futures = [pool.submit(deliver, job) for job in jobs]
+            for future in as_completed(futures):
+                status, uid, db_path = future.result()
+                if status == "sent":
+                    sent += 1
+                elif status == "dead":
+                    dead += 1
+                    dead_by_db.setdefault(db_path, set()).add(uid)
+                else:
+                    failed += 1
+
+        # Prune only the dead IDs from the exact Son Bot database that owned
+        # the recipient. Never touch another Son Bot's users table.
+        for db_path, dead_ids in dead_by_db.items():
+            try:
+                conn = sqlite3.connect(db_path, timeout=15)
+                try:
+                    conn.execute("PRAGMA busy_timeout=15000")
+                    conn.executemany(
+                        "DELETE FROM users WHERE user_id = ?",
+                        [(uid,) for uid in dead_ids]
+                    )
+                    conn.executemany(
+                        "DELETE FROM user_status WHERE user_id = ?",
+                        [(uid,) for uid in dead_ids]
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                details.append(f"Dead-user cleanup warning: {str(exc)[:80]}")
+
+        total = len(jobs)
+        return {
+            "total": total, "sent": sent, "failed": failed,
+            "dead": dead, "details": details
+        }
+    finally:
+        _father_broadcast_lock.release()
+
